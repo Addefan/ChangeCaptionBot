@@ -1,0 +1,16 @@
+{
+  "name": "tg-album-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "status": "tgcloud status",
+    "diff": "tgcloud diff",
+    "deploy": "tgcloud push",
+    "migrate": "tgcloud migrate",
+    "test": "node --test tests/*.test.js"
+  },
+  "devDependencies": {
+    "@tgcloud/cli": "^0.2.0"
+  }
+}
