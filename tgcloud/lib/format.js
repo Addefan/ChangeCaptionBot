@@ -33,6 +33,7 @@ export function summarizeMediaItems(items) {
     photo: 0,
     video: 0,
     live_photo: 0,
+    animation: 0,
     document: 0,
     audio: 0,
   };
@@ -47,6 +48,7 @@ export function summarizeMediaItems(items) {
   if (counts.photo > 0) parts.push(`${counts.photo} фото`);
   if (counts.video > 0) parts.push(`${counts.video} видео`);
   if (counts.live_photo > 0) parts.push(`${counts.live_photo} Live Photo`);
+  if (counts.animation > 0) parts.push(`${counts.animation} GIF`);
   if (counts.document > 0) {
     parts.push(`${counts.document} ${pluralizeRu(counts.document, ['документ', 'документа', 'документов'])}`);
   }
@@ -66,6 +68,8 @@ export function formatFamilyLabel(family) {
   switch (family) {
     case 'visual':
       return 'фото/видео';
+    case 'animation':
+      return 'GIF';
     case 'document':
       return 'документы';
     case 'audio':

@@ -1,17 +1,22 @@
 import { api } from 'sdk';
-import { buildSendMediaGroupPayload, resolveEffectiveCaption } from './album_builder.js';
+import {
+  buildSendMediaGroupPayload,
+  buildSingleInputMedia,
+  resolveEffectiveCaption,
+} from './album_builder.js';
 import {
   isMessageMissingOrUneditableError,
   isNotModifiedError,
   safeClearInlineKeyboard,
 } from './bot_errors.js';
-import { CAPTION_STATE, MEDIA_FAMILIES } from './constants.js';
-import { buildSentAlbumView } from './control_panel.js';
+import { CAPTION_STATE, MEDIA_FAMILIES, SPOILER_MODE } from './constants.js';
+import { buildSentAlbumView, buildSingleSpoilerKeyboard } from './control_panel.js';
 import {
   claimBatchForSending,
   getBatchWithItems,
   markBatchSent,
   revertBatchToCollecting,
+  setBatchSpoilerMode,
   setChatFocus,
   updateBatchCaption,
   updateBatchSentCaptionMessage,
@@ -65,12 +70,10 @@ export async function executeSendAlbum({ batchId, chatId, userId, threadId }) {
     awaitingCaptionForBatchId: null,
   });
 
-  // Снимаем кнопки со старого контрольного сообщения, чтобы исключить повторное нажатие
   if (claimed.controlMessageId) {
     await safeClearInlineKeyboard(targetChatId, claimed.controlMessageId);
   }
 
-  // Отправляем компактный контрол прямо под новым альбомом
   const view = buildSentAlbumView(updatedBatch, data.items, {
     hasCaption: built.hasCaption,
   });
@@ -117,6 +120,7 @@ export async function executeEditSentAlbumCaption({
   const hasCaption = Boolean(resolved.caption && resolved.caption.length > 0);
   const targetChatId = updatedBatch.sentChatId ?? chatId;
   const targetMessageId = updatedBatch.sentCaptionMessageId;
+  const fallbackThreadId = updatedBatch.threadId ?? threadId;
 
   let modeUsed = 'edited';
 
@@ -140,9 +144,7 @@ export async function executeEditSentAlbumCaption({
       if (isNotModifiedError(err)) {
         modeUsed = 'not_modified';
       } else if (isMessageMissingOrUneditableError(err)) {
-        // Фолбэк: переотправляем альбом, если оригинал удалён или истекло окно редактирования
         const built = buildSendMediaGroupPayload(updatedBatch, before.items);
-        const fallbackThreadId = updatedBatch.threadId ?? threadId;
         const resent = await api.sendMediaGroup({
           chat_id: targetChatId,
           ...(fallbackThreadId != null ? { message_thread_id: fallbackThreadId } : {}),
@@ -159,7 +161,6 @@ export async function executeEditSentAlbumCaption({
     }
   } else {
     const built = buildSendMediaGroupPayload(updatedBatch, before.items);
-    const fallbackThreadId = updatedBatch.threadId ?? threadId;
     const resent = await api.sendMediaGroup({
       chat_id: targetChatId,
       ...(fallbackThreadId != null ? { message_thread_id: fallbackThreadId } : {}),
@@ -196,4 +197,96 @@ export async function clearSentCaption({ batchId, chatId, userId, threadId }) {
     caption: null,
     captionEntities: null,
   });
+}
+
+async function callSingleSendMethod({ chatId, threadId, item, hasSpoiler, replyMarkup }) {
+  const base = {
+    chat_id: chatId,
+    ...(threadId != null ? { message_thread_id: threadId } : {}),
+    ...(hasSpoiler ? { has_spoiler: true } : {}),
+    ...(item.caption ? { caption: item.caption } : {}),
+    ...(item.caption && item.captionEntities?.length ? { caption_entities: item.captionEntities } : {}),
+    ...(item.caption && item.showCaptionAboveMedia ? { show_caption_above_media: true } : {}),
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+  };
+
+  switch (item.mediaType) {
+    case 'photo':
+      return api.sendPhoto({ ...base, photo: item.fileId });
+    case 'video':
+      return api.sendVideo({ ...base, video: item.fileId });
+    case 'animation':
+      return api.sendAnimation({ ...base, animation: item.fileId });
+    case 'live_photo':
+      if (item.photoFileId) {
+        return api.sendLivePhoto({ ...base, live_photo: item.fileId, photo: item.photoFileId });
+      }
+      return api.sendVideo({ ...base, video: item.fileId });
+    default:
+      throw new Error(`Unsupported single spoiler mediaType: ${item.mediaType}`);
+  }
+}
+
+export async function sendSingleSpoilerMedia({ batch, item, chatId, threadId, hasSpoiler }) {
+  const targetChatId = batch.chatId ?? chatId;
+  const targetThreadId = batch.threadId ?? threadId;
+  const replyMarkup = buildSingleSpoilerKeyboard(batch.id, hasSpoiler);
+
+  const sent = await callSingleSendMethod({
+    chatId: targetChatId,
+    threadId: targetThreadId,
+    item,
+    hasSpoiler,
+    replyMarkup,
+  });
+
+  await setBatchSpoilerMode(batch.id, hasSpoiler ? SPOILER_MODE.ON : SPOILER_MODE.OFF);
+  await markBatchSent(batch.id, {
+    sentChatId: targetChatId,
+    sentCaptionMessageId: sent.message_id,
+  });
+
+  return sent;
+}
+
+export async function toggleSentSingleSpoiler({ batchId, chatId, threadId }) {
+  const data = await getBatchWithItems(batchId);
+  if (!data || data.items.length === 0) return { ok: false, reason: 'not_found' };
+
+  const { batch, items } = data;
+  const item = items[0];
+  const nextSpoiler = batch.spoilerMode !== SPOILER_MODE.ON;
+  const nextMode = nextSpoiler ? SPOILER_MODE.ON : SPOILER_MODE.OFF;
+  const targetChatId = batch.sentChatId ?? chatId;
+  const replyMarkup = buildSingleSpoilerKeyboard(batch.id, nextSpoiler);
+
+  if (batch.sentCaptionMessageId) {
+    try {
+      await api.editMessageMedia({
+        chat_id: targetChatId,
+        message_id: batch.sentCaptionMessageId,
+        media: buildSingleInputMedia(item, nextSpoiler),
+        reply_markup: replyMarkup,
+      });
+      await setBatchSpoilerMode(batch.id, nextMode);
+      return { ok: true, hasSpoiler: nextSpoiler, modeUsed: 'edited' };
+    } catch (err) {
+      if (isNotModifiedError(err)) {
+        await setBatchSpoilerMode(batch.id, nextMode);
+        return { ok: true, hasSpoiler: nextSpoiler, modeUsed: 'not_modified' };
+      }
+      if (!isMessageMissingOrUneditableError(err)) {
+        throw err;
+      }
+    }
+  }
+
+  await sendSingleSpoilerMedia({
+    batch,
+    item,
+    chatId: targetChatId,
+    threadId: batch.threadId ?? threadId,
+    hasSpoiler: nextSpoiler,
+  });
+  return { ok: true, hasSpoiler: nextSpoiler, modeUsed: 'resent' };
 }

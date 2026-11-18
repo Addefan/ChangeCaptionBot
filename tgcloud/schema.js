@@ -15,7 +15,7 @@ export const chatStates = table(
     scopeKey: text('scope_key').primaryKey(),
     chatId: integer('chat_id').notNull(),
     userId: integer('user_id').notNull(),
-    mode: text('mode').notNull().default('caption'),
+    mode: text('mode').notNull().default('caption'), // 'caption' | 'merge' | 'spoiler'
     activeBatchId: integer('active_batch_id'),
     awaitingCaptionForBatchId: integer('awaiting_caption_for_batch_id'),
     updatedAt: integer('updated_at').notNull(),
@@ -33,15 +33,16 @@ export const batches = table(
     chatId: integer('chat_id').notNull(),
     userId: integer('user_id').notNull(),
     threadId: integer('thread_id'),
-    kind: text('kind').notNull(), // 'caption' | 'merge' | 'single'
+    kind: text('kind').notNull(), // 'caption' | 'merge' | 'single' | 'spoiler'
     mediaGroupId: text('media_group_id'),
-    mediaFamily: text('media_family'), // 'visual' | 'document' | 'audio'
+    mediaFamily: text('media_family'), // 'visual' | 'document' | 'audio' | 'animation'
     status: text('status').notNull().default('collecting'), // 'collecting' | 'sending' | 'sent' | 'cancelled' | 'superseded'
     captionState: text('caption_state').notNull().default('unset'), // 'unset' | 'custom' | 'cleared'
     caption: text('caption'),
     captionEntities: json('caption_entities'),
     showCaptionAboveMedia: boolean('show_caption_above_media').notNull().default(false),
     captionAboveOverridden: boolean('caption_above_overridden').notNull().default(false),
+    spoilerMode: text('spoiler_mode').notNull().default('preserve'), // 'preserve' | 'on' | 'off'
     controlMessageId: integer('control_message_id'),
     controlClaimedAt: integer('control_claimed_at'),
     itemRevision: integer('item_revision').notNull().default(0),
@@ -56,6 +57,9 @@ export const batches = table(
     uidxCaptionGroup: uniqueIndex('uidx_batches_caption_group')
       .on(t.scopeKey, t.kind, t.mediaGroupId)
       .where(sql`kind = 'caption' AND media_group_id IS NOT NULL`),
+    uidxSpoilerGroup: uniqueIndex('uidx_batches_spoiler_group')
+      .on(t.scopeKey, t.kind, t.mediaGroupId)
+      .where(sql`kind = 'spoiler' AND media_group_id IS NOT NULL`),
     uidxActiveMerge: uniqueIndex('uidx_batches_active_merge')
       .on(t.scopeKey)
       .where(sql`kind = 'merge' AND status = 'collecting'`),
@@ -72,8 +76,8 @@ export const batchItems = table(
     chatId: integer('chat_id').notNull(),
     sourceMessageId: integer('source_message_id').notNull(),
     sourceMediaGroupId: text('source_media_group_id'),
-    mediaType: text('media_type').notNull(), // 'photo' | 'video' | 'live_photo' | 'document' | 'audio'
-    mediaFamily: text('media_family').notNull(), // 'visual' | 'document' | 'audio'
+    mediaType: text('media_type').notNull(), // 'photo' | 'video' | 'live_photo' | 'animation' | 'document' | 'audio'
+    mediaFamily: text('media_family').notNull(), // 'visual' | 'animation' | 'document' | 'audio'
     fileId: text('file_id').notNull(),
     photoFileId: text('photo_file_id'),
     hasSpoiler: boolean('has_spoiler').notNull().default(false),

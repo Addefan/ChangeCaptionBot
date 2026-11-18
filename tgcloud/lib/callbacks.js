@@ -1,5 +1,5 @@
 import { api } from 'sdk';
-import { resolveEffectiveCaption } from './album_builder.js';
+import { getBatchSpoilerSummary, resolveEffectiveCaption } from './album_builder.js';
 import {
   isNotModifiedError,
   safeAnswerCallback,
@@ -13,6 +13,7 @@ import {
   MEDIA_FAMILIES,
   MIN_ALBUM_ITEMS,
   MODES,
+  SPOILER_MODE,
 } from './constants.js';
 import {
   buildMainMenuMessage,
@@ -21,7 +22,13 @@ import {
   syncControlMessage,
 } from './control_panel.js';
 import { formatFamilyLabel } from './format.js';
-import { clearSentCaption, executeEditSentAlbumCaption, executeSendAlbum } from './sender.js';
+import {
+  clearSentCaption,
+  executeEditSentAlbumCaption,
+  executeSendAlbum,
+  sendSingleSpoilerMedia,
+  toggleSentSingleSpoiler,
+} from './sender.js';
 import {
   addItemToBatch,
   claimOrGetMergeBatch,
@@ -29,6 +36,7 @@ import {
   makeScopeKey,
   markBatchStatus,
   saveControlMessageId,
+  setBatchSpoilerMode,
   setChatFocus,
   setChatMode,
   toggleShowCaptionAboveMedia,
@@ -68,7 +76,11 @@ export async function handleCallbackQuery(callbackQuery) {
 
   if (namespace === 'mode') {
     const targetMode = parts[1];
-    if (targetMode !== MODES.CAPTION && targetMode !== MODES.MERGE) {
+    if (
+      targetMode !== MODES.CAPTION &&
+      targetMode !== MODES.MERGE &&
+      targetMode !== MODES.SPOILER
+    ) {
       await safeAnswerCallback(callbackQueryId, { text: 'Неизвестный режим.' });
       return;
     }
@@ -76,13 +88,16 @@ export async function handleCallbackQuery(callbackQuery) {
     await setChatMode(chatId, userId, targetMode);
     const view = buildMainMenuMessage(targetMode);
     await editCallbackMessage(message, view);
-    await safeAnswerCallback(callbackQueryId, {
-      text: targetMode === MODES.CAPTION ? 'Режим: Смена подписи' : 'Режим: Объединение в альбом',
-    });
+    const toast =
+      targetMode === MODES.CAPTION
+        ? 'Режим: Смена подписи'
+        : targetMode === MODES.MERGE
+          ? 'Режим: Объединение в альбом'
+          : 'Режим: Спойлер';
+    await safeAnswerCallback(callbackQueryId, { text: toast });
     return;
   }
 
-  // Действия над конкретным batchId
   const action = parts[1];
   const batchId = Number.parseInt(parts[2], 10);
   if (!Number.isInteger(batchId)) {
@@ -170,6 +185,27 @@ export async function handleCallbackQuery(callbackQuery) {
       return;
     }
 
+    if (action === 'spoiler') {
+      if (batch.status !== BATCH_STATUS.COLLECTING) {
+        await safeAnswerCallback(callbackQueryId, { text: 'Альбом уже отправлен.' });
+        return;
+      }
+      const summary = getBatchSpoilerSummary(batch, items);
+      if (!summary.supported) {
+        await safeAnswerCallback(callbackQueryId, {
+          text: 'Спойлер поддерживается только для фото и видео.',
+          show_alert: true,
+        });
+        return;
+      }
+      await setBatchSpoilerMode(batch.id, summary.nextMode);
+      await catchupControlMessage(batch.id);
+      await safeAnswerCallback(callbackQueryId, {
+        text: summary.nextMode === SPOILER_MODE.ON ? 'Спойлер включён' : 'Спойлер отключён',
+      });
+      return;
+    }
+
     if (action === 'reedit') {
       if (batch.status !== BATCH_STATUS.SENT) {
         await safeAnswerCallback(callbackQueryId, { text: 'Сначала отправьте альбом.' });
@@ -243,6 +279,15 @@ export async function handleCallbackQuery(callbackQuery) {
         return;
       }
 
+      const firstItem = items[0];
+      if (firstItem.mediaFamily === MEDIA_FAMILIES.ANIMATION) {
+        await safeAnswerCallback(callbackQueryId, {
+          text: 'GIF нельзя объединить в альбом, но можно скрыть под спойлер.',
+          show_alert: true,
+        });
+        return;
+      }
+
       await setChatMode(chatId, userId, MODES.MERGE);
       const { batch: mergeBatch } = await claimOrGetMergeBatch({
         scopeKey,
@@ -251,7 +296,6 @@ export async function handleCallbackQuery(callbackQuery) {
         threadId,
       });
 
-      const firstItem = items[0];
       const addRes = await addItemToBatch({
         batch: mergeBatch,
         sourceMessageId: firstItem.sourceMessageId,
@@ -362,6 +406,111 @@ export async function handleCallbackQuery(callbackQuery) {
       await catchupControlMessage(batch.id);
       await safeAnswerCallback(callbackQueryId, {
         text: updated?.showCaptionAboveMedia ? 'Текст будет над медиа' : 'Текст будет под медиа',
+      });
+      return;
+    }
+
+    if (action === 'spoiler') {
+      const summary = getBatchSpoilerSummary(batch, items);
+      if (!summary.supported) {
+        await safeAnswerCallback(callbackQueryId, {
+          text: 'Спойлер поддерживается только для фото и видео.',
+          show_alert: true,
+        });
+        return;
+      }
+      await setBatchSpoilerMode(batch.id, summary.nextMode);
+      await catchupControlMessage(batch.id);
+      await safeAnswerCallback(callbackQueryId, {
+        text: summary.nextMode === SPOILER_MODE.ON ? 'Спойлер включён' : 'Спойлер отключён',
+      });
+      return;
+    }
+  }
+
+  if (namespace === 'sp') {
+    if (action === 'adopt') {
+      if (batch.kind !== BATCH_KINDS.SINGLE || items.length === 0) {
+        await safeAnswerCallback(callbackQueryId, { text: 'Файл уже недоступен.' });
+        return;
+      }
+
+      const item = items[0];
+      if (
+        item.mediaFamily !== MEDIA_FAMILIES.VISUAL &&
+        item.mediaFamily !== MEDIA_FAMILIES.ANIMATION
+      ) {
+        await safeAnswerCallback(callbackQueryId, {
+          text: 'Документы и аудио нельзя скрыть под спойлер.',
+          show_alert: true,
+        });
+        return;
+      }
+
+      const nextSpoiler = !item.hasSpoiler;
+      await sendSingleSpoilerMedia({
+        batch,
+        item,
+        chatId,
+        threadId,
+        hasSpoiler: nextSpoiler,
+      });
+      await editCallbackMessage(message, {
+        text: nextSpoiler ? '✅ Медиа скрыто под спойлер (ниже).' : '✅ Спойлер снят (ниже).',
+        replyMarkup: { inline_keyboard: [] },
+      });
+      await safeAnswerCallback(callbackQueryId, {
+        text: nextSpoiler ? 'Скрыто под спойлер!' : 'Спойлер снят!',
+      });
+      return;
+    }
+
+    if (action === 'send_on' || action === 'send_off') {
+      if (batch.status !== BATCH_STATUS.COLLECTING) {
+        await safeAnswerCallback(callbackQueryId, { text: 'Альбом уже отправлен.' });
+        return;
+      }
+      if (items.length < MIN_ALBUM_ITEMS) {
+        await safeAnswerCallback(callbackQueryId, {
+          text: 'Дождитесь загрузки всех элементов альбома (минимум 2).',
+          show_alert: true,
+        });
+        return;
+      }
+
+      const targetSpoiler = action === 'send_on' ? SPOILER_MODE.ON : SPOILER_MODE.OFF;
+      await setBatchSpoilerMode(batch.id, targetSpoiler);
+
+      const sendResult = await executeSendAlbum({
+        batchId: batch.id,
+        chatId,
+        userId,
+        threadId,
+      });
+
+      if (!sendResult.ok) {
+        await safeAnswerCallback(callbackQueryId, { text: 'Альбом уже отправляется.' });
+        return;
+      }
+
+      await safeAnswerCallback(callbackQueryId, {
+        text: action === 'send_on' ? 'Отправлено со спойлером!' : 'Отправлено без спойлера!',
+      });
+      return;
+    }
+
+    if (action === 'toggle_sent') {
+      if (batch.status !== BATCH_STATUS.SENT) {
+        await safeAnswerCallback(callbackQueryId, { text: 'Сообщение ещё не отправлено.' });
+        return;
+      }
+      const res = await toggleSentSingleSpoiler({ batchId: batch.id, chatId, threadId });
+      if (!res.ok) {
+        await safeAnswerCallback(callbackQueryId, { text: 'Не удалось обновить спойлер.', show_alert: true });
+        return;
+      }
+      await safeAnswerCallback(callbackQueryId, {
+        text: res.hasSpoiler ? 'Спойлер включён' : 'Спойлер убран',
       });
       return;
     }

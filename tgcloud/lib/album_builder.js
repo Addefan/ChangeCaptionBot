@@ -5,6 +5,7 @@ import {
   MAX_CAPTION_LENGTH,
   MEDIA_FAMILIES,
   MIN_ALBUM_ITEMS,
+  SPOILER_MODE,
 } from './constants.js';
 
 export function getOriginalCaptionFromItems(items) {
@@ -47,7 +48,7 @@ export function resolveEffectiveCaption(batch, items) {
     };
   }
 
-  if (batch.kind === BATCH_KINDS.MERGE) {
+  if (batch.kind === BATCH_KINDS.MERGE || batch.kind === BATCH_KINDS.SPOILER) {
     const inherited = getOriginalCaptionFromItems(items);
     if (inherited.caption) {
       return {
@@ -69,18 +70,80 @@ export function resolveEffectiveCaption(batch, items) {
   };
 }
 
+export function resolveItemSpoiler(batch, item) {
+  if (
+    item.mediaFamily !== MEDIA_FAMILIES.VISUAL &&
+    item.mediaFamily !== MEDIA_FAMILIES.ANIMATION
+  ) {
+    return false;
+  }
+  if (batch?.spoilerMode === SPOILER_MODE.ON) return true;
+  if (batch?.spoilerMode === SPOILER_MODE.OFF) return false;
+  return Boolean(item.hasSpoiler);
+}
+
+export function getBatchSpoilerSummary(batch, items) {
+  const supportsSpoiler = items.some(
+    (item) => item.mediaFamily === MEDIA_FAMILIES.VISUAL || item.mediaFamily === MEDIA_FAMILIES.ANIMATION,
+  );
+  if (!supportsSpoiler) {
+    return {
+      supported: false,
+      allOn: false,
+      someOn: false,
+      statusText: 'не поддерживается для этого типа',
+      buttonLabel: null,
+      nextMode: SPOILER_MODE.PRESERVE,
+    };
+  }
+
+  const flags = items.map((item) => resolveItemSpoiler(batch, item));
+  const allOn = flags.length > 0 && flags.every(Boolean);
+  const someOn = flags.some(Boolean);
+
+  if (allOn) {
+    return {
+      supported: true,
+      allOn: true,
+      someOn: true,
+      statusText: 'вкл (под спойлером)',
+      buttonLabel: '👁 Убрать спойлер',
+      nextMode: SPOILER_MODE.OFF,
+    };
+  }
+
+  if (someOn) {
+    return {
+      supported: true,
+      allOn: false,
+      someOn: true,
+      statusText: 'частично (как в оригинале)',
+      buttonLabel: '🫣 Накрыть всё спойлером',
+      nextMode: SPOILER_MODE.ON,
+    };
+  }
+
+  return {
+    supported: true,
+    allOn: false,
+    someOn: false,
+    statusText: 'выкл',
+    buttonLabel: '🫣 Накрыть спойлером',
+    nextMode: SPOILER_MODE.ON,
+  };
+}
+
 export function getCaptionCarrierIndex(mediaFamily, itemCount) {
   if (itemCount <= 0) return 0;
-  // Для фото/видео Telegram отображает единую подпись альбома с 1-го элемента;
-  // для документов и аудио единая подпись отображается под группой, если она на последнем файле.
   if (mediaFamily === MEDIA_FAMILIES.DOCUMENT || mediaFamily === MEDIA_FAMILIES.AUDIO) {
     return itemCount - 1;
   }
   return 0;
 }
 
-function toInputMedia(item, captionPayload) {
-  const isVisual = item.mediaFamily === MEDIA_FAMILIES.VISUAL;
+function toInputMedia(item, captionPayload, useSpoiler) {
+  const isVisualOrAnim =
+    item.mediaFamily === MEDIA_FAMILIES.VISUAL || item.mediaFamily === MEDIA_FAMILIES.ANIMATION;
   let mediaObject;
 
   if (item.mediaType === 'live_photo') {
@@ -103,7 +166,7 @@ function toInputMedia(item, captionPayload) {
     };
   }
 
-  if (isVisual && item.hasSpoiler) {
+  if (isVisualOrAnim && useSpoiler) {
     mediaObject.has_spoiler = true;
   }
 
@@ -112,12 +175,24 @@ function toInputMedia(item, captionPayload) {
     if (captionPayload.captionEntities && captionPayload.captionEntities.length > 0) {
       mediaObject.caption_entities = captionPayload.captionEntities;
     }
-    if (isVisual && captionPayload.showCaptionAboveMedia) {
+    if (isVisualOrAnim && captionPayload.showCaptionAboveMedia) {
       mediaObject.show_caption_above_media = true;
     }
   }
 
   return mediaObject;
+}
+
+export function buildSingleInputMedia(item, hasSpoiler) {
+  const captionPayload = item.caption
+    ? {
+        caption: item.caption,
+        captionEntities: Array.isArray(item.captionEntities) ? item.captionEntities : null,
+        showCaptionAboveMedia: Boolean(item.showCaptionAboveMedia),
+      }
+    : null;
+
+  return toInputMedia(item, captionPayload, Boolean(hasSpoiler));
 }
 
 export function buildSendMediaGroupPayload(batch, items) {
@@ -129,6 +204,9 @@ export function buildSendMediaGroupPayload(batch, items) {
   }
 
   const family = batch.mediaFamily || items[0].mediaFamily;
+  if (family === MEDIA_FAMILIES.ANIMATION) {
+    throw new Error('Telegram Bot API does not allow animations in media groups');
+  }
   for (const item of items) {
     if (item.mediaFamily !== family) {
       throw new Error(`Incompatible media family in batch: expected ${family}, got ${item.mediaFamily}`);
@@ -144,7 +222,11 @@ export function buildSendMediaGroupPayload(batch, items) {
   const hasCaption = Boolean(resolved.caption && resolved.caption.length > 0);
 
   const media = items.map((item, idx) =>
-    toInputMedia(item, idx === captionIndex && hasCaption ? resolved : null),
+    toInputMedia(
+      item,
+      idx === captionIndex && hasCaption ? resolved : null,
+      resolveItemSpoiler(batch, item),
+    ),
   );
 
   return {

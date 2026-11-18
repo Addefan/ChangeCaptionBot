@@ -75,6 +75,22 @@ export function extractMediaFromMessage(message) {
     };
   }
 
+  if (message.animation?.file_id) {
+    return {
+      supported: true,
+      item: {
+        mediaType: 'animation',
+        mediaFamily: MEDIA_FAMILIES.ANIMATION,
+        fileId: message.animation.file_id,
+        photoFileId: null,
+        hasSpoiler,
+        caption,
+        captionEntities,
+        showCaptionAboveMedia,
+      },
+    };
+  }
+
   if (message.document?.file_id) {
     return {
       supported: true,
@@ -107,28 +123,22 @@ export function extractMediaFromMessage(message) {
     };
   }
 
-  if (message.animation) {
-    return {
-      supported: false,
-      unsupportedReason: 'GIF-анимации Telegram Bot API не разрешает включать в альбомы. Отправьте видео или фото.',
-    };
-  }
   if (message.sticker) {
     return {
       supported: false,
-      unsupportedReason: 'Стикеры нельзя объединить в альбом.',
+      unsupportedReason: 'Стикеры нельзя объединить в альбом или скрыть под спойлер.',
     };
   }
   if (message.voice) {
     return {
       supported: false,
-      unsupportedReason: 'Голосовые сообщения нельзя объединить в альбом.',
+      unsupportedReason: 'Голосовые сообщения нельзя объединить в альбом или скрыть под спойлер.',
     };
   }
   if (message.video_note) {
     return {
       supported: false,
-      unsupportedReason: 'Видеосообщения (кружки) нельзя объединить в альбом.',
+      unsupportedReason: 'Видеосообщения (кружки) нельзя объединить в альбом или скрыть под спойлер.',
     };
   }
   if (message.paid_media) {

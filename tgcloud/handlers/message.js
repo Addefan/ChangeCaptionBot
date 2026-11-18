@@ -7,8 +7,10 @@ import {
   CAPTION_STATE,
   MAX_ALBUM_ITEMS,
   MAX_CAPTION_LENGTH,
+  MEDIA_FAMILIES,
   MIN_ALBUM_ITEMS,
   MODES,
+  SPOILER_MODE,
 } from '../lib/constants.js';
 import {
   buildSentAlbumView,
@@ -17,20 +19,26 @@ import {
 } from '../lib/control_panel.js';
 import { extractCommand, formatFamilyLabel } from '../lib/format.js';
 import { extractMediaFromMessage, extractThreadId } from '../lib/media.js';
-import { executeEditSentAlbumCaption, executeSendAlbum } from '../lib/sender.js';
+import {
+  executeEditSentAlbumCaption,
+  executeSendAlbum,
+  sendSingleSpoilerMedia,
+} from '../lib/sender.js';
 import {
   addItemToBatch,
   claimOrGetCaptionBatch,
   claimOrGetMergeBatch,
+  claimOrGetSpoilerBatch,
   claimOverflowWarning,
   createSingleHintBatch,
+  createSingleMediaBatch,
   getActiveMergeBatch,
   getBatchWithItems,
   getOrCreateChatState,
   makeScopeKey,
   pruneOldBatches,
   setChatFocus,
-  supersedeOtherCaptionBatches,
+  supersedeOtherBatchesByKind,
   updateBatchCaption,
 } from '../lib/store.js';
 
@@ -44,8 +52,40 @@ async function sendTextNotice(chatId, threadId, text, replyMarkup) {
   });
 }
 
+async function handleAnimationOutsideSpoilerMode({ message, extracted, state, chatId, userId, threadId }) {
+  const hintBatch = await createSingleHintBatch({
+    scopeKey: state.scopeKey,
+    chatId,
+    userId,
+    threadId,
+    sourceMessageId: message.message_id,
+    item: extracted.item,
+  });
+
+  await sendTextNotice(
+    chatId,
+    threadId,
+    [
+      '⚠️ <b>GIF-анимации</b> Telegram Bot API не разрешает включать в альбомы.',
+      '',
+      'Но вы можете сразу накрыть этот GIF спойлером или перейти в режим <b>🫣 Спойлер</b>.',
+    ].join('\n'),
+    {
+      inline_keyboard: [
+        [{ text: '🫣 Скрыть этот GIF под спойлер', callback_data: `sp:adopt:${hintBatch.id}` }],
+        [{ text: '🫣 Включить режим спойлера', callback_data: 'mode:spoiler' }],
+      ],
+    },
+  );
+}
+
 async function handleCaptionModeMedia({ message, extracted, state, chatId, userId, threadId }) {
   const scopeKey = state.scopeKey;
+
+  if (extracted.item.mediaFamily === MEDIA_FAMILIES.ANIMATION) {
+    await handleAnimationOutsideSpoilerMode({ message, extracted, state, chatId, userId, threadId });
+    return;
+  }
 
   if (!message.media_group_id) {
     const singleBatch = await createSingleHintBatch({
@@ -57,6 +97,19 @@ async function handleCaptionModeMedia({ message, extracted, state, chatId, userI
       item: extracted.item,
     });
 
+    const buttons = [
+      [{ text: '➕ Добавить этот файл в объединение', callback_data: `merge:adopt:${singleBatch.id}` }],
+    ];
+    if (extracted.item.mediaFamily === MEDIA_FAMILIES.VISUAL) {
+      buttons.push([
+        {
+          text: extracted.item.hasSpoiler ? '👁 Снять спойлер с файла' : '🫣 Скрыть этот файл под спойлер',
+          callback_data: `sp:adopt:${singleBatch.id}`,
+        },
+      ]);
+    }
+    buttons.push([{ text: '🖼 Включить режим объединения', callback_data: 'mode:merge' }]);
+
     await sendTextNotice(
       chatId,
       threadId,
@@ -64,14 +117,9 @@ async function handleCaptionModeMedia({ message, extracted, state, chatId, userI
         'ℹ️ Вы отправили <b>1 файл</b> в режиме <b>«Смена подписи»</b>.',
         '',
         'Для смены подписи нужен альбом (от 2 файлов, отправленных вместе).',
-        'Если вы хотите собрать альбом из нескольких отдельных файлов — переключитесь в режим <b>«Объединение в альбом»</b>.',
+        'Выберите действие для этого файла ниже или отправьте готовый альбом.',
       ].join('\n'),
-      {
-        inline_keyboard: [
-          [{ text: '➕ Добавить этот файл в объединение', callback_data: `merge:adopt:${singleBatch.id}` }],
-          [{ text: '🖼 Включить режим объединения', callback_data: 'mode:merge' }],
-        ],
-      },
+      { inline_keyboard: buttons },
     );
     return;
   }
@@ -85,7 +133,7 @@ async function handleCaptionModeMedia({ message, extracted, state, chatId, userI
   });
 
   if (isCreator) {
-    const superseded = await supersedeOtherCaptionBatches(scopeKey, batch.id);
+    const superseded = await supersedeOtherBatchesByKind(scopeKey, BATCH_KINDS.CAPTION, batch.id);
     for (const oldBatch of superseded) {
       if (oldBatch.controlMessageId) {
         await safeClearInlineKeyboard(chatId, oldBatch.controlMessageId);
@@ -125,6 +173,12 @@ async function handleCaptionModeMedia({ message, extracted, state, chatId, userI
 
 async function handleMergeModeMedia({ message, extracted, state, chatId, userId, threadId }) {
   const scopeKey = state.scopeKey;
+
+  if (extracted.item.mediaFamily === MEDIA_FAMILIES.ANIMATION) {
+    await handleAnimationOutsideSpoilerMode({ message, extracted, state, chatId, userId, threadId });
+    return;
+  }
+
   const { batch, isCreator } = await claimOrGetMergeBatch({
     scopeKey,
     chatId,
@@ -174,6 +228,92 @@ async function handleMergeModeMedia({ message, extracted, state, chatId, userId,
         `⚠️ Telegram ограничивает один альбом максимум <b>${MAX_ALBUM_ITEMS} элементами</b>. В сборку вошли первые 10 файлов, остальные были пропущены.`,
       );
     }
+  }
+
+  await syncControlMessage(batch.id);
+}
+
+async function handleSpoilerModeMedia({ message, extracted, state, chatId, userId, threadId }) {
+  const scopeKey = state.scopeKey;
+  const item = extracted.item;
+
+  if (
+    item.mediaFamily !== MEDIA_FAMILIES.VISUAL &&
+    item.mediaFamily !== MEDIA_FAMILIES.ANIMATION
+  ) {
+    await sendTextNotice(
+      chatId,
+      threadId,
+      '⚠️ В Telegram спойлер поддерживается только для фото, видео, Live Photo и GIF (документы и аудио под спойлер скрыть нельзя).',
+    );
+    return;
+  }
+
+  // Одиночное медиа — мгновенный спойлер (или снятие, если уже под спойлером) в 1 шаг
+  if (!message.media_group_id || item.mediaFamily === MEDIA_FAMILIES.ANIMATION) {
+    const nextSpoiler = !item.hasSpoiler;
+    const { batch, item: savedItem } = await createSingleMediaBatch({
+      scopeKey,
+      chatId,
+      userId,
+      threadId,
+      sourceMessageId: message.message_id,
+      item,
+      kind: BATCH_KINDS.SPOILER,
+      status: BATCH_STATUS.COLLECTING,
+      spoilerMode: nextSpoiler ? SPOILER_MODE.ON : SPOILER_MODE.OFF,
+    });
+
+    await sendSingleSpoilerMedia({
+      batch,
+      item: savedItem,
+      chatId,
+      threadId,
+      hasSpoiler: nextSpoiler,
+    });
+    return;
+  }
+
+  // Альбом (2–10 файлов)
+  const { batch, isCreator } = await claimOrGetSpoilerBatch({
+    scopeKey,
+    chatId,
+    userId,
+    threadId,
+    mediaGroupId: message.media_group_id,
+  });
+
+  if (isCreator) {
+    const superseded = await supersedeOtherBatchesByKind(scopeKey, BATCH_KINDS.SPOILER, batch.id);
+    for (const oldBatch of superseded) {
+      if (oldBatch.controlMessageId) {
+        await safeClearInlineKeyboard(chatId, oldBatch.controlMessageId);
+      }
+    }
+    await pruneOldBatches();
+  }
+
+  if (!batch || batch.status !== BATCH_STATUS.COLLECTING) {
+    return;
+  }
+
+  await setChatFocus(chatId, userId, { activeBatchId: batch.id });
+
+  const addRes = await addItemToBatch({
+    batch,
+    sourceMessageId: message.message_id,
+    sourceMediaGroupId: message.media_group_id,
+    item,
+    enforceMaxItems: MAX_ALBUM_ITEMS,
+  });
+
+  if (addRes.status === 'incompatible_family') {
+    await sendTextNotice(
+      chatId,
+      threadId,
+      `⚠️ Элемент пропущен: в одном альбоме нельзя смешивать <b>${formatFamilyLabel(addRes.expectedFamily)}</b> и <b>${formatFamilyLabel(addRes.actualFamily)}</b>.`,
+    );
+    return;
   }
 
   await syncControlMessage(batch.id);
@@ -281,6 +421,15 @@ async function handleTextMessage({ message, state, chatId, userId, threadId }) {
     return;
   }
 
+  if (state.mode === MODES.SPOILER) {
+    await sendTextNotice(
+      chatId,
+      threadId,
+      '🫣 Сейчас активен режим <b>«Спойлер»</b>.\nОтправьте фото, видео, Live Photo, GIF или альбом — и бот скроет их под спойлер.',
+    );
+    return;
+  }
+
   await sendTextNotice(
     chatId,
     threadId,
@@ -289,7 +438,6 @@ async function handleTextMessage({ message, state, chatId, userId, threadId }) {
 }
 
 export default async function handleMessage(payload, ctx) {
-  // Telegram Serverless передаёт Message первым аргументом (и Update в ctx.update)
   const message = payload?.chat ? payload : payload?.message ?? ctx?.update?.message;
   if (!message || !message.chat) return;
   if (message.from?.is_bot) return;
@@ -316,8 +464,10 @@ export default async function handleMessage(payload, ctx) {
 
       if (state.mode === MODES.CAPTION) {
         await handleCaptionModeMedia({ message, extracted, state, chatId, userId, threadId });
-      } else {
+      } else if (state.mode === MODES.MERGE) {
         await handleMergeModeMedia({ message, extracted, state, chatId, userId, threadId });
+      } else {
+        await handleSpoilerModeMedia({ message, extracted, state, chatId, userId, threadId });
       }
       return;
     }

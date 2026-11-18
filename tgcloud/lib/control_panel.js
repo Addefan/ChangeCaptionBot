@@ -1,5 +1,9 @@
 import { api } from 'sdk';
-import { getOriginalCaptionFromItems, resolveEffectiveCaption } from './album_builder.js';
+import {
+  getBatchSpoilerSummary,
+  getOriginalCaptionFromItems,
+  resolveEffectiveCaption,
+} from './album_builder.js';
 import {
   isBlockedOrForbiddenError,
   isMessageMissingOrUneditableError,
@@ -25,7 +29,14 @@ import {
 
 export function buildMainMenuMessage(currentMode) {
   const isCaption = currentMode === MODES.CAPTION;
-  const modeLabel = isCaption ? '📝 Смена подписи к альбому' : '🖼 Объединение в альбом';
+  const isMerge = currentMode === MODES.MERGE;
+  const isSpoiler = currentMode === MODES.SPOILER;
+
+  const modeLabel = isCaption
+    ? '📝 Смена подписи к альбому'
+    : isMerge
+      ? '🖼 Объединение в альбом'
+      : '🫣 Спойлер';
 
   const text = [
     '<b>Альбом-мастер бот</b>',
@@ -33,10 +44,9 @@ export function buildMainMenuMessage(currentMode) {
     `Активный режим: <b>${modeLabel}</b>`,
     '',
     '<b>Доступные функции:</b>',
-    '1️⃣ <b>Смена подписи</b> — отправьте альбом (2–10 фото/видео вместе) и затем напишите новую подпись. Можно полностью убрать подпись или перенести её над медиа.',
-    '2️⃣ <b>Объединение в альбом</b> — отправляйте отдельные фото, видео или готовые альбомы, а бот соберёт их в одно сообщение (до 10 файлов).',
-    '',
-    'Выберите режим ниже или используйте команды /caption и /merge.',
+    '1️⃣ <b>Смена подписи</b> (/caption) — отправьте альбом (2–10 фото/видео) и затем напишите новую подпись. Можно удалить подпись, перенести её вверх или накрыть альбом спойлером.',
+    '2️⃣ <b>Объединение в альбом</b> (/merge) — отправляйте отдельные фото, видео или готовые альбомы, а бот соберёт их в одно сообщение (до 10 файлов) и при желании скроет под спойлер.',
+    '3️⃣ <b>Спойлер</b> (/spoiler) — мгновенно скрывает под спойлер (или снимает его) с фото, видео, Live Photo, GIF или целого альбома, сохраняя исходную подпись.',
   ].join('\n');
 
   const replyMarkup = {
@@ -47,8 +57,14 @@ export function buildMainMenuMessage(currentMode) {
           callback_data: 'mode:caption',
         },
         {
-          text: `${!isCaption ? '✅ ' : ''}🖼 Объединение в альбом`,
+          text: `${isMerge ? '✅ ' : ''}🖼 Объединение`,
           callback_data: 'mode:merge',
+        },
+      ],
+      [
+        {
+          text: `${isSpoiler ? '✅ ' : ''}🫣 Спойлер`,
+          callback_data: 'mode:spoiler',
         },
       ],
     ],
@@ -57,11 +73,25 @@ export function buildMainMenuMessage(currentMode) {
   return { text, replyMarkup };
 }
 
+export function buildSingleSpoilerKeyboard(batchId, hasSpoiler) {
+  return {
+    inline_keyboard: [
+      [
+        {
+          text: hasSpoiler ? '👁 Убрать спойлер' : '🫣 Вернуть спойлер',
+          callback_data: `sp:toggle_sent:${batchId}`,
+        },
+      ],
+    ],
+  };
+}
+
 export function buildCaptionCollectingView(batch, items) {
   const original = getOriginalCaptionFromItems(items);
   const summary = summarizeMediaItems(items);
   const count = items.length;
   const isVisual = batch.mediaFamily === MEDIA_FAMILIES.VISUAL;
+  const spoiler = getBatchSpoilerSummary(batch, items);
 
   const lines = [
     '<b>📝 Режим: Смена подписи</b>',
@@ -74,6 +104,7 @@ export function buildCaptionCollectingView(batch, items) {
     lines.push(
       `📍 Позиция подписи: <b>${batch.showCaptionAboveMedia ? 'над медиа' : 'под медиа'}</b>`,
     );
+    lines.push(`🫣 Спойлер: <b>${spoiler.statusText}</b>`);
   }
 
   lines.push(
@@ -90,8 +121,12 @@ export function buildCaptionCollectingView(batch, items) {
   if (isVisual) {
     keyboard.push([
       {
-        text: batch.showCaptionAboveMedia ? '⬇️ Показать текст снизу' : '⬆️ Показать текст сверху',
+        text: batch.showCaptionAboveMedia ? '⬇️ Текст снизу' : '⬆️ Текст сверху',
         callback_data: `cap:above:${batch.id}`,
+      },
+      {
+        text: spoiler.buttonLabel,
+        callback_data: `cap:spoiler:${batch.id}`,
       },
     ]);
   }
@@ -112,6 +147,7 @@ export function buildMergeCollectingView(batch, items, { awaitingCaption = false
   const summary = summarizeMediaItems(items);
   const effective = resolveEffectiveCaption(batch, items);
   const isVisual = batch.mediaFamily === MEDIA_FAMILIES.VISUAL;
+  const spoiler = getBatchSpoilerSummary(batch, items);
 
   const lines = [
     '<b>🖼 Режим: Объединение в альбом</b>',
@@ -129,10 +165,13 @@ export function buildMergeCollectingView(batch, items, { awaitingCaption = false
       : formatCaptionPreview(effective.caption);
   lines.push(`💬 Подпись: ${captionNote}`);
 
-  if (isVisual && effective.caption) {
-    lines.push(
-      `📍 Позиция подписи: <b>${effective.showCaptionAboveMedia ? 'над медиа' : 'под медиа'}</b>`,
-    );
+  if (isVisual) {
+    if (effective.caption) {
+      lines.push(
+        `📍 Позиция подписи: <b>${effective.showCaptionAboveMedia ? 'над медиа' : 'под медиа'}</b>`,
+      );
+    }
+    lines.push(`🫣 Спойлер: <b>${spoiler.statusText}</b>`);
   }
 
   lines.push('');
@@ -157,17 +196,57 @@ export function buildMergeCollectingView(batch, items, { awaitingCaption = false
   }
   keyboard.push(captionRow);
 
-  if (isVisual && effective.caption) {
-    keyboard.push([
-      {
+  if (isVisual) {
+    const visualOptionsRow = [
+      { text: spoiler.buttonLabel, callback_data: `merge:spoiler:${batch.id}` },
+    ];
+    if (effective.caption) {
+      visualOptionsRow.unshift({
         text: effective.showCaptionAboveMedia ? '⬇️ Текст снизу' : '⬆️ Текст сверху',
         callback_data: `merge:above:${batch.id}`,
-      },
-    ]);
+      });
+    }
+    keyboard.push(visualOptionsRow);
   }
 
   keyboard.push([
     { text: '🧹 Очистить', callback_data: `batch:cancel:${batch.id}` },
+    { text: '📝 Смена подписи', callback_data: 'mode:caption' },
+  ]);
+
+  return {
+    text: lines.join('\n'),
+    replyMarkup: { inline_keyboard: keyboard },
+  };
+}
+
+export function buildSpoilerCollectingView(batch, items) {
+  const count = items.length;
+  const summary = summarizeMediaItems(items);
+  const effective = resolveEffectiveCaption(batch, items);
+
+  const lines = [
+    '<b>🫣 Режим: Спойлер</b>',
+    '',
+    `📥 Альбом получен: <b>${count}</b> (${summary})`,
+    `💬 Подпись: ${formatCaptionPreview(effective.caption)}`,
+    '',
+    count < MIN_ALBUM_ITEMS
+      ? '⏳ Ожидаю остальные файлы альбома…'
+      : 'Выберите, как отправить этот альбом (исходная подпись и форматирование сохранятся):',
+  ];
+
+  const keyboard = [];
+  if (count >= MIN_ALBUM_ITEMS) {
+    keyboard.push([
+      { text: `🫣 Отправить со спойлером (${count})`, callback_data: `sp:send_on:${batch.id}` },
+    ]);
+    keyboard.push([
+      { text: `👁 Отправить без спойлера (${count})`, callback_data: `sp:send_off:${batch.id}` },
+    ]);
+  }
+  keyboard.push([
+    { text: '❌ Отмена', callback_data: `batch:cancel:${batch.id}` },
     { text: '📝 Смена подписи', callback_data: 'mode:caption' },
   ]);
 
@@ -199,7 +278,9 @@ export function buildSentAlbumView(batch, items, { hasCaption, awaitingReedit = 
   const subtitle =
     batch.kind === BATCH_KINDS.MERGE
       ? 'Можете сразу отправлять новые файлы для следующего альбома или изменить подпись у этого.'
-      : 'Можете отправить следующий альбом или поправить подпись у этого.';
+      : batch.kind === BATCH_KINDS.SPOILER
+        ? 'Можете отправить следующее фото/видео/GIF или поправить подпись у этого альбома.'
+        : 'Можете отправить следующий альбом или поправить подпись у этого.';
 
   const keyboard = [
     [{ text: '✏️ Изменить подпись', callback_data: `cap:reedit:${batch.id}` }],
@@ -217,9 +298,12 @@ export function buildSentAlbumView(batch, items, { hasCaption, awaitingReedit = 
   }
 
   keyboard.push([
-    batch.kind === BATCH_KINDS.MERGE
-      ? { text: '📝 Режим смены подписи', callback_data: 'mode:caption' }
-      : { text: '🖼 Режим объединения', callback_data: 'mode:merge' },
+    batch.kind === BATCH_KINDS.CAPTION
+      ? { text: '🖼 Объединение', callback_data: 'mode:merge' }
+      : { text: '📝 Смена подписи', callback_data: 'mode:caption' },
+    batch.kind === BATCH_KINDS.SPOILER
+      ? { text: '🖼 Объединение', callback_data: 'mode:merge' }
+      : { text: '🫣 Спойлер', callback_data: 'mode:spoiler' },
   ]);
 
   return {
@@ -231,6 +315,9 @@ export function buildSentAlbumView(batch, items, { hasCaption, awaitingReedit = 
 function renderBatchView(batch, items, options) {
   if (batch.kind === BATCH_KINDS.CAPTION) {
     return buildCaptionCollectingView(batch, items);
+  }
+  if (batch.kind === BATCH_KINDS.SPOILER) {
+    return buildSpoilerCollectingView(batch, items);
   }
   return buildMergeCollectingView(batch, items, options);
 }
@@ -294,7 +381,6 @@ export async function catchupControlMessage(batchId, options = {}) {
       await advanceRenderedRevision(batchId, targetRevision);
     }
 
-    // Если во время HTTP-вызова пришли ещё файлы — сделаем ещё один проход
     const after = await getBatchWithItems(batchId);
     if (!after || after.batch.itemRevision <= targetRevision) {
       return;

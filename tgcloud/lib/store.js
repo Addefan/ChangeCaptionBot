@@ -6,6 +6,7 @@ import {
   inArray,
   isNull,
   lt,
+  ne,
   or,
   sql,
 } from 'sdk/db';
@@ -18,6 +19,7 @@ import {
   MAX_ALBUM_ITEMS,
   MODES,
   PRUNE_RETENTION_MS,
+  SPOILER_MODE,
 } from './constants.js';
 
 export function makeScopeKey(chatId, userId) {
@@ -160,12 +162,12 @@ export async function claimOrGetCaptionBatch({ scopeKey, chatId, userId, threadI
     INSERT INTO batches (
       scope_key, chat_id, user_id, thread_id, kind, media_group_id,
       status, caption_state, show_caption_above_media, caption_above_overridden,
-      item_revision, rendered_revision, created_at, updated_at
+      spoiler_mode, item_revision, rendered_revision, created_at, updated_at
     )
     VALUES (
       ${scopeKey}, ${chatId}, ${userId}, ${threadId}, ${BATCH_KINDS.CAPTION}, ${mediaGroupId},
       ${BATCH_STATUS.COLLECTING}, ${CAPTION_STATE.UNSET}, ${0}, ${0},
-      ${0}, ${0}, ${now}, ${now}
+      ${SPOILER_MODE.PRESERVE}, ${0}, ${0}, ${now}, ${now}
     )
     ON CONFLICT (scope_key, kind, media_group_id)
       WHERE kind = 'caption' AND media_group_id IS NOT NULL
@@ -194,18 +196,58 @@ export async function claimOrGetCaptionBatch({ scopeKey, chatId, userId, threadI
   return { batch: existing, isCreator: false };
 }
 
+export async function claimOrGetSpoilerBatch({ scopeKey, chatId, userId, threadId, mediaGroupId }) {
+  const now = Date.now();
+  const insertRes = await db.run(sql`
+    INSERT INTO batches (
+      scope_key, chat_id, user_id, thread_id, kind, media_group_id,
+      status, caption_state, show_caption_above_media, caption_above_overridden,
+      spoiler_mode, item_revision, rendered_revision, created_at, updated_at
+    )
+    VALUES (
+      ${scopeKey}, ${chatId}, ${userId}, ${threadId}, ${BATCH_KINDS.SPOILER}, ${mediaGroupId},
+      ${BATCH_STATUS.COLLECTING}, ${CAPTION_STATE.UNSET}, ${0}, ${0},
+      ${SPOILER_MODE.ON}, ${0}, ${0}, ${now}, ${now}
+    )
+    ON CONFLICT (scope_key, kind, media_group_id)
+      WHERE kind = 'spoiler' AND media_group_id IS NOT NULL
+      DO NOTHING
+    RETURNING id
+  `);
+
+  const createdId = extractReturnedId(insertRes);
+  if (createdId != null) {
+    const batch = await getBatchById(createdId);
+    return { batch, isCreator: true };
+  }
+
+  const existing = await db
+    .select()
+    .from(batches)
+    .where(
+      and(
+        eq(batches.scopeKey, scopeKey),
+        eq(batches.kind, BATCH_KINDS.SPOILER),
+        eq(batches.mediaGroupId, mediaGroupId),
+      ),
+    )
+    .get();
+
+  return { batch: existing, isCreator: false };
+}
+
 export async function claimOrGetMergeBatch({ scopeKey, chatId, userId, threadId }) {
   const now = Date.now();
   const insertRes = await db.run(sql`
     INSERT INTO batches (
       scope_key, chat_id, user_id, thread_id, kind, media_group_id,
       status, caption_state, show_caption_above_media, caption_above_overridden,
-      item_revision, rendered_revision, created_at, updated_at
+      spoiler_mode, item_revision, rendered_revision, created_at, updated_at
     )
     VALUES (
       ${scopeKey}, ${chatId}, ${userId}, ${threadId}, ${BATCH_KINDS.MERGE}, ${null},
       ${BATCH_STATUS.COLLECTING}, ${CAPTION_STATE.UNSET}, ${0}, ${0},
-      ${0}, ${0}, ${now}, ${now}
+      ${SPOILER_MODE.PRESERVE}, ${0}, ${0}, ${now}, ${now}
     )
     ON CONFLICT (scope_key)
       WHERE kind = 'merge' AND status = 'collecting'
@@ -234,7 +276,17 @@ export async function claimOrGetMergeBatch({ scopeKey, chatId, userId, threadId 
   return { batch: existing, isCreator: false };
 }
 
-export async function createSingleHintBatch({ scopeKey, chatId, userId, threadId, sourceMessageId, item }) {
+export async function createSingleMediaBatch({
+  scopeKey,
+  chatId,
+  userId,
+  threadId,
+  sourceMessageId,
+  item,
+  kind = BATCH_KINDS.SINGLE,
+  status = BATCH_STATUS.COLLECTING,
+  spoilerMode = SPOILER_MODE.PRESERVE,
+}) {
   const now = Date.now();
   const [batch] = await db
     .insert(batches)
@@ -243,13 +295,14 @@ export async function createSingleHintBatch({ scopeKey, chatId, userId, threadId
       chatId,
       userId,
       threadId,
-      kind: BATCH_KINDS.SINGLE,
+      kind,
       mediaGroupId: null,
       mediaFamily: item.mediaFamily,
-      status: BATCH_STATUS.COLLECTING,
+      status,
       captionState: CAPTION_STATE.UNSET,
-      showCaptionAboveMedia: false,
+      showCaptionAboveMedia: item.showCaptionAboveMedia,
       captionAboveOverridden: false,
+      spoilerMode,
       itemRevision: 1,
       renderedRevision: 0,
       createdAt: now,
@@ -258,7 +311,7 @@ export async function createSingleHintBatch({ scopeKey, chatId, userId, threadId
     .returning()
     .run();
 
-  await db
+  const [savedItem] = await db
     .insert(batchItems)
     .values({
       batchId: batch.id,
@@ -275,12 +328,23 @@ export async function createSingleHintBatch({ scopeKey, chatId, userId, threadId
       showCaptionAboveMedia: item.showCaptionAboveMedia,
       createdAt: now,
     })
+    .returning()
     .run();
 
+  return { batch, item: savedItem };
+}
+
+export async function createSingleHintBatch(params) {
+  const { batch } = await createSingleMediaBatch({
+    ...params,
+    kind: BATCH_KINDS.SINGLE,
+    status: BATCH_STATUS.COLLECTING,
+    spoilerMode: SPOILER_MODE.PRESERVE,
+  });
   return batch;
 }
 
-export async function supersedeOtherCaptionBatches(scopeKey, keepBatchId) {
+export async function supersedeOtherBatchesByKind(scopeKey, kind, keepBatchId) {
   const now = Date.now();
   return db
     .update(batches)
@@ -291,7 +355,7 @@ export async function supersedeOtherCaptionBatches(scopeKey, keepBatchId) {
     .where(
       and(
         eq(batches.scopeKey, scopeKey),
-        eq(batches.kind, BATCH_KINDS.CAPTION),
+        eq(batches.kind, kind),
         eq(batches.status, BATCH_STATUS.COLLECTING),
         lt(batches.id, keepBatchId),
       ),
@@ -313,7 +377,6 @@ export async function addItemToBatch({
 
   const now = Date.now();
 
-  // Атомарная фиксация совместимого семейства медиа для альбома
   const [familyLocked] = await db
     .update(batches)
     .set({
@@ -364,7 +427,6 @@ export async function addItemToBatch({
     return { status: 'duplicate' };
   }
 
-  // Атомарное ограничение лимита 10 элементов при параллельных обновлениях
   let overflowTrimmed = false;
   const orderedIds = await db
     .select({ id: batchItems.id })
@@ -383,7 +445,6 @@ export async function addItemToBatch({
     }
   }
 
-  // Наследуем show_caption_above_media от оригинального элемента, если пользователь его ещё не менял
   if (item.showCaptionAboveMedia && item.mediaFamily === 'visual') {
     await db
       .update(batches)
@@ -418,7 +479,7 @@ export async function claimOverflowWarning(batchId, warningKey) {
     .where(
       and(
         eq(batches.id, batchId),
-        or(isNull(batches.overflowWarningKey), sql`${batches.overflowWarningKey} != ${warningKey}`),
+        or(isNull(batches.overflowWarningKey), ne(batches.overflowWarningKey, warningKey)),
       ),
     )
     .returning()
@@ -489,6 +550,20 @@ export async function updateBatchCaption(batchId, { captionState, caption, capti
       captionEntities: captionEntities && captionEntities.length > 0 ? captionEntities : null,
       itemRevision: sql`${batches.itemRevision} + 1`,
       updatedAt: now,
+    })
+    .where(eq(batches.id, batchId))
+    .returning()
+    .run();
+  return updated ?? null;
+}
+
+export async function setBatchSpoilerMode(batchId, spoilerMode) {
+  const [updated] = await db
+    .update(batches)
+    .set({
+      spoilerMode,
+      itemRevision: sql`${batches.itemRevision} + 1`,
+      updatedAt: Date.now(),
     })
     .where(eq(batches.id, batchId))
     .returning()
@@ -595,7 +670,6 @@ export async function pruneOldBatches(now = Date.now()) {
   if (stale.length === 0) return;
 
   const ids = stale.map((row) => row.id);
-  // Нет foreign key каскадов — всегда удаляем дочерние строки перед родительскими
   await db.delete(batchItems).where(inArray(batchItems.batchId, ids)).run();
   await db.delete(batches).where(inArray(batches.id, ids)).run();
 }
