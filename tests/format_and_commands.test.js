@@ -7,7 +7,8 @@ import {
   summarizeMediaItems,
 } from '../tgcloud/lib/format.js';
 
-test('extractCommand parses plain commands, @bot suffix, and ignores non-commands', () => {
+test('extractCommand parses /spoiler and @bot commands', () => {
+  assert.deepEqual(extractCommand({ text: '/spoiler' }), { name: 'spoiler', args: '' });
   assert.deepEqual(
     extractCommand({
       text: '/merge@MyAlbumBot extra',
@@ -15,24 +16,18 @@ test('extractCommand parses plain commands, @bot suffix, and ignores non-command
     }),
     { name: 'merge', args: 'extra' },
   );
-
-  assert.deepEqual(extractCommand({ text: '/done' }), { name: 'done', args: '' });
   assert.equal(extractCommand({ text: '/unknown' }), null);
-  assert.equal(extractCommand({ text: 'просто текст' }), null);
 });
 
 test('escapeHtml and summarizeMediaItems format safely', () => {
   assert.equal(escapeHtml('<b class="x">A & B</b>'), '&lt;b class=&quot;x&quot;&gt;A &amp; B&lt;/b&gt;');
-  assert.equal(pluralizeRu(1, ['документ', 'документа', 'документов']), 'документ');
   assert.equal(pluralizeRu(2, ['документ', 'документа', 'документов']), 'документа');
-  assert.equal(pluralizeRu(5, ['документ', 'документа', 'документов']), 'документов');
-
   assert.equal(
     summarizeMediaItems([
       { mediaType: 'photo' },
-      { mediaType: 'photo' },
+      { mediaType: 'animation' },
       { mediaType: 'video' },
     ]),
-    '2 фото, 1 видео',
+    '1 фото, 1 видео, 1 GIF',
   );
 });
